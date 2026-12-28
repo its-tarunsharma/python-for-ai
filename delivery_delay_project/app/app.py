@@ -27,6 +27,7 @@ APP_DIR = Path(__file__).resolve().parent
 ROOT = APP_DIR.parent
 MODEL_PATH = ROOT / "models" / "best_model.joblib"
 METRICS_PATH = ROOT / "reports" / "final_metrics.json"
+THRESHOLD_PATH = ROOT / "reports" / "threshold.json"
 PARAMS_PATH = ROOT / "reports" / "best_params.json"
 OPTIONS_PATH = ROOT / "reports" / "feature_options.json"
 TEST_PATH = ROOT / "data" / "processed" / "test.csv"
@@ -140,7 +141,10 @@ def login_screen():
             role = st.radio("Sign in as", ["Admin", "Staff"], horizontal=True)
             username = st.text_input("Username")
             password = st.text_input("Password", type="password")
-            ok = st.form_submit_button("Sign in")
+            try:
+                ok = st.form_submit_button("Sign in", width="stretch")
+            except TypeError:  # older Streamlit versions
+                ok = st.form_submit_button("Sign in", use_container_width=True)
         if is_demo:
             st.caption("Demo accounts: admin / admin123 · staff / staff123")
         if ok:
@@ -180,6 +184,9 @@ def load_model():
 
 model = load_model()
 metrics = json.loads(METRICS_PATH.read_text()) if METRICS_PATH.exists() else {}
+# same decision threshold as the API (tuned in training, reports/threshold.json)
+THRESHOLD = float(json.loads(THRESHOLD_PATH.read_text())["threshold"]) if THRESHOLD_PATH.exists() else 0.5
+AT_RISK_FROM = round(THRESHOLD * 0.6, 2)   # "At risk" = clearly above the baseline but below the delay threshold
 model_name = "Logistic Regression"
 if PARAMS_PATH.exists():
     model_name = json.loads(PARAMS_PATH.read_text()).get("model", model_name)
@@ -201,7 +208,7 @@ def load_orders(n: int = 60) -> pd.DataFrame:
     prob = model.predict_proba(df[FEATURES])[:, 1]
     out = df.copy()
     out["prob"] = prob
-    out["status"] = np.where(prob >= 0.5, "Delayed", np.where(prob >= 0.3, "At risk", "On time"))
+    out["status"] = np.where(prob >= THRESHOLD, "Delayed", np.where(prob >= AT_RISK_FROM, "At risk", "On time"))
     out["id"] = 10000 + np.arange(len(out))[::-1]
     out["lat"] = out["drop_lat"]
     out["lon"] = out["drop_lon"]
@@ -644,7 +651,7 @@ with tab_predict:
                 }
                 prob = float(model.predict_proba(pd.DataFrame([row])[FEATURES])[0, 1])
             pct = round(prob * 100)
-            delayed = prob >= 0.5
+            delayed = prob >= THRESHOLD
             chips = "".join(
                 f'<span class="chip {kind}" style="animation-delay:{0.5 + i * 0.15:.2f}s">{text}</span>'
                 for i, (text, kind) in enumerate(explain(row, prob))
