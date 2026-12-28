@@ -1,0 +1,23 @@
+# secrets and local settings
+.env
+.streamlit/secrets.toml
+*.secret
+
+# local databases (login history lives in PostgreSQL from Phase 3)
+*.db
+*.sqlite3
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# big raw data: download it from Kaggle instead of committing it
+data/raw/
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
