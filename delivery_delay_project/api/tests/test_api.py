@@ -1,35 +1,86 @@
+"""FastAPI backend for the Delivery Delay Predictor (real-data model).
+
+Run from the project folder (delivery_delay_project/):
+    uvicorn api.main:app --reload
+Docs open at http://127.0.0.1:8000/docs
+"""
 import json
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
-from fastapi.testclient import TestClient
+import joblib
+import pandas as pd
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
 
-from api.main import app
-
-OPTIONS = json.loads((Path(__file__).resolve().parent.parent / "reports" / "feature_options.json").read_text())
-SAMPLE = {
-    "distance_km": 8, "agent_age": 30, "agent_rating": 4.5, "order_hour": 18, "order_weekday": 4,
-    "weather": OPTIONS["weather"][0], "traffic": OPTIONS["traffic"][0], "vehicle": OPTIONS["vehicle"][0],
-    "area": OPTIONS["area"][0], "category": OPTIONS["category"][0],
-}
-
-
-def test_health():
-    with TestClient(app) as c:
-        assert c.get("/health").json()["model_loaded"] is True
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_PATH = ROOT / "models" / "best_model.joblib"
+OPTIONS_PATH = ROOT / "reports" / "feature_options.json"
+THRESHOLD_PATH = ROOT / "reports" / "threshold.json"
+FEATURES = ["distance_km", "agent_age", "agent_rating", "order_hour", "order_weekday",
+            "weather", "traffic", "vehicle", "area", "category"]
+state: dict = {}
 
 
-def test_predict_ok():
-    with TestClient(app) as c:
-        r = c.post("/predict", json=SAMPLE)
-        assert r.status_code == 200
-        assert 0 <= r.json()["delay_probability"] <= 1
+def load_threshold() -> float:
+    """Decision threshold tuned in training (reports/threshold.json). Falls back to 0.5 if the file is missing."""
+    if THRESHOLD_PATH.exists():
+        return float(json.loads(THRESHOLD_PATH.read_text())["threshold"])
+    return 0.5
 
 
-def test_predict_rejects_unknown_category():
-    with TestClient(app) as c:
-        assert c.post("/predict", json={**SAMPLE, "traffic": "Insane"}).status_code == 422
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    state["model"] = joblib.load(MODEL_PATH) if MODEL_PATH.exists() else None
+    state["threshold"] = load_threshold()
+    state["options"] = json.loads(OPTIONS_PATH.read_text()) if OPTIONS_PATH.exists() else {}
+    yield
+    state.clear()
 
 
-def test_predict_rejects_out_of_range():
-    with TestClient(app) as c:
-        assert c.post("/predict", json={**SAMPLE, "agent_rating": 9}).status_code == 422
+app = FastAPI(title="Delivery Delay API", version="2.1.0", lifespan=lifespan)
+
+
+class DeliveryInput(BaseModel):
+    distance_km: float = Field(..., ge=0.1, le=100)
+    agent_age: int = Field(..., ge=18, le=70)
+    agent_rating: float = Field(..., ge=1, le=5)
+    order_hour: int = Field(..., ge=0, le=23)
+    order_weekday: int = Field(..., ge=0, le=6, description="0 = Monday ... 6 = Sunday")
+    weather: str
+    traffic: str
+    vehicle: str
+    area: str
+    category: str
+
+
+class Prediction(BaseModel):
+    delay_probability: float
+    threshold: float
+    status: Literal["DELAYED", "ON_TIME"]
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model_loaded": state.get("model") is not None, "threshold": state.get("threshold")}
+
+
+@app.get("/options")
+def options():
+    """The category values the model was trained on."""
+    return state.get("options", {})
+
+
+@app.post("/predict", response_model=Prediction)
+def predict(item: DeliveryInput):
+    model = state.get("model")
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+    for field, allowed in state.get("options", {}).items():
+        if field in item.model_fields_set and isinstance(allowed, list) and getattr(item, field, None) not in allowed:
+            raise HTTPException(status_code=422, detail=f"{field} must be one of {allowed}")
+    prob = float(model.predict_proba(pd.DataFrame([item.model_dump()])[FEATURES])[0, 1])
+    threshold = state["threshold"]
+    return Prediction(delay_probability=round(prob, 4), threshold=threshold,
+                      status="DELAYED" if prob >= threshold else "ON_TIME")
