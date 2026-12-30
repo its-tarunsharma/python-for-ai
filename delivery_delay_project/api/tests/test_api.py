@@ -95,3 +95,23 @@ def test_service_down_is_a_clear_503(monkeypatch):
 def test_bad_coordinates_rejected():
     with TestClient(app) as c:
         assert c.post("/conditions", json={"start": {"lat": 99, "lon": 0}, "end": {"lat": 1, "lon": 1}}).status_code == 422
+
+
+# ---- Phase 3: predictions are saved when a database is configured ----
+def test_predictions_are_saved(tmp_path, monkeypatch):
+    from services.db import Database
+    from services.store import Store
+    import services.store as store_module
+    store = Store(Database(f"sqlite:///{tmp_path / 'api.db'}"))
+    monkeypatch.setattr(store_module, "_store", store)
+    monkeypatch.setenv("DATABASE_URL", store.db.url)
+    with TestClient(app) as c:
+        assert c.post("/predict", json=SAMPLE).status_code == 200
+    saved = store.recent_predictions()
+    assert len(saved) == 1 and saved[0]["source"] == "api" and saved[0]["features"]["distance_km"] == SAMPLE["distance_km"]
+
+
+def test_database_failure_does_not_break_predict(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://nobody:nothing@127.0.0.1:1/none")
+    with TestClient(app) as c:
+        assert c.post("/predict", json=SAMPLE).status_code == 200

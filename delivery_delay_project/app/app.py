@@ -4,10 +4,10 @@ Run from the project folder:  streamlit run app/app.py
 """
 import hmac
 import json
+import os
 import re
-import sqlite3
+import sys
 import time
-from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -25,6 +25,7 @@ except Exception:
 
 APP_DIR = Path(__file__).resolve().parent
 ROOT = APP_DIR.parent
+sys.path.insert(0, str(ROOT))   # so `services` can be imported
 MODEL_PATH = ROOT / "models" / "best_model.joblib"
 METRICS_PATH = ROOT / "reports" / "final_metrics.json"
 THRESHOLD_PATH = ROOT / "reports" / "threshold.json"
@@ -50,14 +51,14 @@ def html(markup: str) -> None:
 # ---------- Splash intro (first load of a session only) ----------
 SPLASH_CSS = """
 <style>
-.splash{position:fixed;inset:0;z-index:999999;background:#000;display:flex;flex-direction:column;
+.splash{position:fixed;inset:0;z-index:999999;background:#100B1D;display:flex;flex-direction:column;
 align-items:center;justify-content:center;font-family:'Poppins',sans-serif}
-.splash-logo{font-size:clamp(3rem,11vw,7rem);font-weight:800;letter-spacing:.12em;color:#e50914;
-text-shadow:0 0 30px rgba(229,9,20,.7),0 0 80px rgba(229,9,20,.4);animation:sl-in 1.6s cubic-bezier(.2,.8,.2,1) both}
-.splash-logo span{color:#fff}
+.splash-logo{font-size:clamp(3rem,11vw,7rem);font-weight:800;letter-spacing:.12em;color:#c4b5fd;
+text-shadow:0 0 30px rgba(139,92,246,.55),0 0 80px rgba(139,92,246,.3);animation:sl-in 1.6s cubic-bezier(.2,.8,.2,1) both}
+.splash-logo span{color:#8b5cf6}
 .splash-truck{font-size:3rem;margin-top:.4rem;animation:sl-drive 2.4s ease-in-out both}
-.splash-bar{width:min(320px,60vw);height:4px;border-radius:99px;background:#222;margin-top:1.4rem;overflow:hidden}
-.splash-bar::after{content:"";display:block;height:100%;width:0;background:linear-gradient(90deg,#e50914,#ff6a3d);
+.splash-bar{width:min(320px,60vw);height:4px;border-radius:99px;background:#271b3d;margin-top:1.4rem;overflow:hidden}
+.splash-bar::after{content:"";display:block;height:100%;width:0;background:linear-gradient(90deg,#8b5cf6,#c4b5fd);
 animation:sl-bar 2.6s ease-out forwards}
 @keyframes sl-in{0%{opacity:0;transform:scale(1.8);filter:blur(14px)}60%{opacity:1;filter:blur(0)}100%{opacity:1;transform:scale(1)}}
 @keyframes sl-drive{0%{transform:translateX(-160px);opacity:0}30%{opacity:1}100%{transform:translateX(160px);opacity:0}}
@@ -77,59 +78,55 @@ if "splash_done" not in st.session_state:
     time.sleep(3)
     splash.empty()
 
-# ---------- Login history (saved in a small SQLite file) ----------
-DB_PATH = ROOT / "data" / "app_data.db"
+# ---------- Database (PostgreSQL) ----------
 IST = timezone(timedelta(hours=5, minutes=30))
-_CREATE = ("CREATE TABLE IF NOT EXISTS login_events ("
-           "id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, role TEXT, logged_in_at TEXT)")
-
-
-def log_login(username: str, role: str) -> None:
-    """Record who signed in and when (IST). Never blocks the login if saving fails."""
-    try:
-        with closing(sqlite3.connect(DB_PATH)) as con:
-            con.execute(_CREATE)
-            con.execute("INSERT INTO login_events (username, role, logged_in_at) VALUES (?, ?, ?)",
-                        (username, role, datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S")))
-            con.commit()
-    except Exception:
-        pass
+try:  # the database address lives in Streamlit secrets (or an environment variable), never in Git
+    if "DATABASE_URL" in st.secrets:
+        os.environ.setdefault("DATABASE_URL", str(st.secrets["DATABASE_URL"]))
+except Exception:
+    pass
+from services.store import get_store  # noqa: E402
 
 
 def read_logins(limit: int = 200) -> pd.DataFrame:
+    cols = ["username", "role", "logged_in_at"]
     try:
-        with closing(sqlite3.connect(DB_PATH)) as con:
-            con.execute(_CREATE)
-            return pd.read_sql_query(
-                "SELECT username, role, logged_in_at FROM login_events ORDER BY id DESC LIMIT ?",
-                con, params=(limit,))
+        store = get_store()
+        rows = store.recent_logins(limit) if store else []
+        return pd.DataFrame(rows)[cols] if rows else pd.DataFrame(columns=cols)
     except Exception:
-        return pd.DataFrame(columns=["username", "role", "logged_in_at"])
+        return pd.DataFrame(columns=cols)
+
+
+def save_prediction_safe(row: dict, prob: float, delayed: bool, start, end, cond: dict) -> None:
+    """Store every prediction. A database problem never blocks the result."""
+    try:
+        store = get_store()
+        if store:
+            u = st.session_state.get("user", {})
+            store.save_prediction(
+                row, prob, THRESHOLD, "DELAYED" if delayed else "ON_TIME", user_id=u.get("id"), username=u.get("name"),
+                source="streamlit", start=(start[0], start[1]), end=(end[0], end[1]),
+                conditions={"straight_km": cond.get("straight_km"), "road_km": cond["route"]["km"],
+                            "weather": cond.get("weather"), "traffic": cond.get("traffic"),
+                            "traffic_source": cond.get("traffic_source"), "area": cond.get("area")})
+    except Exception:
+        pass
 
 
 # ---------- Login (Admin / Staff) ----------
-DEMO_USERS = {
-    "admin": {"password": "admin123", "role": "Admin"},
-    "staff": {"password": "staff123", "role": "Staff"},
-}
-
-
-def get_users():
-    """Real accounts come from Streamlit secrets; demo accounts are only a fallback."""
+def secrets_users() -> dict:
+    """Only used when no database is configured: accounts typed into Streamlit secrets. There are no built-in demo accounts."""
     try:
-        users = {
-            name.lower(): {"password": str(v["password"]), "role": str(v.get("role", "Staff"))}
-            for name, v in st.secrets["users"].items()
-        }
-        if users:
-            return users, False
+        return {name.lower(): {"password": str(v["password"]), "role": str(v.get("role", "Staff"))}
+                for name, v in st.secrets["users"].items()}
     except Exception:
-        pass
-    return DEMO_USERS, True
+        return {}
 
 
 def login_screen():
-    users, is_demo = get_users()
+    use_db = bool(os.environ.get("DATABASE_URL"))
+    fallback = {} if use_db else secrets_users()
     _, mid, _ = st.columns([1, 1.4, 1])
     with mid:
         html(
@@ -137,6 +134,9 @@ def login_screen():
             '<div class="login-title">DeliveryAI</div>'
             '<div class="login-sub">Sign in to continue</div></div>'
         )
+        if not use_db and not fallback:
+            st.error("No accounts are set up yet. Add DATABASE_URL to the app secrets and create a user "
+                     "with scripts/create_user.py (see the README).")
         with st.form("login"):
             role = st.radio("Sign in as", ["Admin", "Staff"], horizontal=True)
             username = st.text_input("Username")
@@ -145,17 +145,24 @@ def login_screen():
                 ok = st.form_submit_button("Sign in", width="stretch")
             except TypeError:  # older Streamlit versions
                 ok = st.form_submit_button("Sign in", use_container_width=True)
-        if is_demo:
-            st.caption("Demo accounts: admin / admin123 · staff / staff123")
         if ok:
-            u = users.get(username.strip().lower())
-            if (u and u["role"].lower() == role.lower()
-                    and hmac.compare_digest(u["password"].encode(), password.encode())):
-                st.session_state["user"] = {"name": username.strip(), "role": u["role"]}
-                log_login(username.strip().lower(), u["role"])
-                st.rerun()
+            name = username.strip().lower()
+            if use_db:
+                try:
+                    u = get_store().authenticate(name, password, role, source="streamlit")
+                except Exception:
+                    st.error("Sign-in is unavailable right now. Please try again in a moment.")
+                    return
+                if u:
+                    st.session_state["user"] = {"name": u["username"], "role": u["role"], "id": u["id"]}
+                    st.rerun()
             else:
-                st.error("Wrong username, password or role.")
+                u = fallback.get(name)
+                if (u and u["role"].lower() == role.lower()
+                        and hmac.compare_digest(u["password"].encode(), password.encode())):
+                    st.session_state["user"] = {"name": name, "role": u["role"]}
+                    st.rerun()
+            st.error("Wrong username, password or role.")
 
 
 if "user" not in st.session_state:
@@ -197,7 +204,7 @@ for _p in (OPTIONS_PATH, TEST_PATH):
         st.stop()
 
 OPTIONS = json.loads(OPTIONS_PATH.read_text())
-STATUS_COLORS = {"On time": (182, 240, 60), "At risk": (124, 58, 237), "Delayed": (239, 68, 68)}
+STATUS_COLORS = {"On time": (34, 197, 94), "At risk": (245, 158, 11), "Delayed": (239, 68, 68)}   # green / amber / red are used ONLY for status
 
 
 @st.cache_data(show_spinner=False)
@@ -249,10 +256,15 @@ def history_dialog():
          f'<th>Logged in (IST)</th></tr></thead><tbody>{rows}</tbody></table></div>')
 
 
+tab_names = ["Dashboard", "Predict"] + (["About"] if is_admin else [])
+
+# One glass navigation bar: brand (left) · page links (centre) · avatar menu (right)
 with st.container(key="topbar"):
-    bar_left, bar_right = st.columns([5, 1])
+    bar_left, bar_mid, bar_right = st.columns([1, 2, 1], vertical_alignment="center")
     with bar_left:
-        html('<div class="brand"><span class="logo-dot">🚚</span>DeliveryAI</div>')
+        html('<div class="brand"><span class="logo-dot">🚚</span><span class="brand-name">Delivery<b>AI</b></span></div>')
+    with bar_mid:
+        page = st.radio("Navigate", tab_names, horizontal=True, key="nav", label_visibility="collapsed")
     with bar_right:
         with st.popover(user["name"][:1].upper()):
             html(f'<div class="menu-head"><span class="avatar">{user["name"][:1].upper()}</span>'
@@ -266,34 +278,44 @@ with st.container(key="topbar"):
 if is_admin and st.session_state.pop("show_hist", False):
     history_dialog()
 
-tab_names = ["Dashboard", "Predict"] + (["About"] if is_admin else [])
-tabs = st.tabs(tab_names)
-tab_dash, tab_predict = tabs[0], tabs[1]
-tab_about = tabs[2] if is_admin else None
+ICONS = {   # small line icons for the KPI tiles (inline SVG, no extra dependency)
+    "route": '<path d="M5 19a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM19 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"/><path d="M7 17h7a3 3 0 0 0 0-6h-4a3 3 0 0 1 0-6h5"/>',
+    "check": '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+    "alert": '<path d="M12 3 2 20h20L12 3z"/><path d="M12 10v4M12 17.5v.01"/>',
+    "target": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/>',
+}
+
+
+def kpi(name: str, value: str, icon: str, light: bool = False, sub: str = "") -> str:
+    svg = f'<svg class="kpi-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{ICONS[icon]}</svg>'
+    sub_html = f'<div class="kpi-sub">{sub}</div>' if sub else ""
+    return (f'<div class="kpi{" light" if light else ""}"><div class="kpi-top"><div class="kpi-name">{name}</div>{svg}</div>'
+            f'<div class="kpi-val">{value}</div>{sub_html}</div>')
+
 
 # =====================================================  DASHBOARD
-with tab_dash:
+if page == "Dashboard":
     left, right = st.columns([1, 2.4], gap="medium")
 
     with left:
         on_time_rate = share["On time"] * 100
         html(
             '<div class="kpi-grid">'
-            f'<div class="kpi light"><div class="kpi-name">Avg delivery distance</div><div class="kpi-val">{orders["distance_km"].mean():.1f} km</div></div>'
-            f'<div class="kpi"><div class="kpi-name">Predicted on-time rate</div><div class="kpi-val">{on_time_rate:.0f}%</div></div>'
-            f'<div class="kpi"><div class="kpi-name">Orders at risk</div><div class="kpi-val">{counts.get("At risk", 0) + counts.get("Delayed", 0)}</div></div>'
-            f'<div class="kpi"><div class="kpi-name">Model accuracy</div><div class="kpi-val">{metrics.get("accuracy", 0):.1%}</div></div>'
-            "</div>"
+            + kpi("Avg delivery distance", f'{orders["distance_km"].mean():.1f} km', "route", light=True)
+            + kpi("Predicted on-time rate", f"{on_time_rate:.0f}%", "check")
+            + kpi("Orders at risk", str(counts.get("At risk", 0) + counts.get("Delayed", 0)), "alert")
+            + kpi("Model accuracy", f'{metrics.get("accuracy", 0):.1%}', "target")
+            + "</div>"
         )
         html(
             '<div class="card"><div class="card-title">Status Overview</div>'
             '<div class="stack">'
-            f'<span style="width:{share["On time"]*100:.1f}%;background:#b6f03c"></span>'
-            f'<span style="width:{share["At risk"]*100:.1f}%;background:#7c3aed"></span>'
+            f'<span style="width:{share["On time"]*100:.1f}%;background:#22c55e"></span>'
+            f'<span style="width:{share["At risk"]*100:.1f}%;background:#f59e0b"></span>'
             f'<span style="width:{share["Delayed"]*100:.1f}%;background:#ef4444"></span></div>'
             '<div class="legend">'
-            f'<span><i style="background:#b6f03c"></i>On time {counts.get("On time", 0)}</span>'
-            f'<span><i style="background:#7c3aed"></i>At risk {counts.get("At risk", 0)}</span>'
+            f'<span><i style="background:#22c55e"></i>On time {counts.get("On time", 0)}</span>'
+            f'<span><i style="background:#f59e0b"></i>At risk {counts.get("At risk", 0)}</span>'
             f'<span><i style="background:#ef4444"></i>Delayed {counts.get("Delayed", 0)}</span></div></div>'
         )
         by_traffic = orders.groupby("traffic")["prob"].mean()
@@ -307,7 +329,11 @@ with tab_dash:
             '<div class="premium"><div class="prem-top"><span class="logo-dot dark">🚚</span>'
             f'<span class="prem-pill">ROC-AUC {metrics.get("roc_auc", 0):.3f}</span></div>'
             f'<div class="prem-title">DeliveryAI Model</div>'
-            f'<div class="prem-sub">{model_name}, trained on {len(pd.read_csv(TRAIN_PATH)):,} real deliveries</div></div>'
+            f'<div class="prem-sub">{model_name}, trained on {len(pd.read_csv(TRAIN_PATH)):,} real deliveries</div>'
+            '<div class="prem-stats">'
+            f'<div><b>{metrics.get("recall", 0):.0%}</b><span>Recall</span></div>'
+            f'<div><b>{metrics.get("precision", 0):.0%}</b><span>Precision</span></div>'
+            f'<div><b>{metrics.get("f1", 0):.2f}</b><span>F1</span></div></div></div>'
         )
 
     with right:
@@ -556,131 +582,133 @@ def live_conditions(start, end, hour: int, weekday: int) -> dict:
     }
 
 
-with tab_predict:
-    html('<div class="card-title">Route</div>')
-    r1, r2 = st.columns(2)
-    with r1:
-        start = place_picker("📍 Starting point", "start", allow_gps=True)
-    with r2:
-        end = place_picker("🏁 Delivery point", "end")
+if page == "Predict":
+    col_in, col_out = st.columns([1, 1.55], gap="large")
+    with col_in:
+        with st.container(border=True, key="inputs_card"):
+            html('<div class="card-title">Route</div>')
+            start = place_picker("📍 Starting point", "start", allow_gps=True)
+            end = place_picker("🏁 Delivery point", "end")
 
-    html('<div class="card-title" style="margin-top:1rem">Delivery</div>')
-    a1, a2, a3 = st.columns(3)
-    agents = load_agents()
-    with a1:
-        agent_id = st.selectbox("🪪 Delivery agent ID", agents["agent_id"].tolist())
-        agent = agents[agents["agent_id"] == agent_id].iloc[0]
-        html(f'<div class="agent-card"><b>{agent_id}</b><span>Age {int(agent["age"])} · ⭐ {float(agent["rating"]):.1f}</span></div>')
-    with a2:
-        category = st.selectbox("📦 Item category", OPTIONS["category"])
-        v_opts = OPTIONS["vehicle"]
-        v_idx = v_opts.index(agent["vehicle"]) if agent["vehicle"] in v_opts else 0
-        vehicle = st.selectbox("🛵 Vehicle", v_opts, index=v_idx, key=f"veh_{agent_id}")
-    with a3:
-        depart_now = st.checkbox("🕒 Depart now (live time)", value=True)
-        if depart_now:
-            _now = datetime.now(IST)
-            hour, weekday = _now.hour, _now.weekday()
-            st.caption(f"{WEEKDAYS[weekday]}, {_now:%H:%M} IST")
+            html('<div class="card-title" style="margin-top:1rem">Delivery</div>')
+            a1, a2 = st.columns(2)
+            a3 = st.container()
+            agents = load_agents()
+            with a1:
+                agent_id = st.selectbox("🪪 Delivery agent ID", agents["agent_id"].tolist())
+                agent = agents[agents["agent_id"] == agent_id].iloc[0]
+                html(f'<div class="agent-card"><b>{agent_id}</b><span>Age {int(agent["age"])} · ⭐ {float(agent["rating"]):.1f}</span></div>')
+            with a2:
+                category = st.selectbox("📦 Item category", OPTIONS["category"])
+                v_opts = OPTIONS["vehicle"]
+                v_idx = v_opts.index(agent["vehicle"]) if agent["vehicle"] in v_opts else 0
+                vehicle = st.selectbox("🛵 Vehicle", v_opts, index=v_idx, key=f"veh_{agent_id}")
+            with a3:
+                depart_now = st.checkbox("🕒 Depart now (live time)", value=True)
+                if depart_now:
+                    _now = datetime.now(IST)
+                    hour, weekday = _now.hour, _now.weekday()
+                    st.caption(f"{WEEKDAYS[weekday]}, {_now:%H:%M} IST")
+                else:
+                    hour = st.slider("Order hour", 0, 23, 18)
+                    weekday = WEEKDAYS.index(st.selectbox("Day", WEEKDAYS))
+
+        st.write("")
+        predict_clicked = st.button("🚀 Predict delivery status", disabled=not (start and end), key="predict_btn")
+    with col_out:
+        if not (start and end):
+            html('<div class="card muted" style="margin-top:1rem">Enter a starting point and a delivery point to see the route, live traffic and weather.</div>')
         else:
-            hour = st.slider("Order hour", 0, 23, 18)
-            weekday = WEEKDAYS.index(st.selectbox("Day", WEEKDAYS))
-
-    st.write("")
-    predict_clicked = st.button("🚀 Predict delivery status", disabled=not (start and end), key="predict_btn")
-
-    if not (start and end):
-        html('<div class="card muted" style="margin-top:1rem">Enter a starting point and a delivery point to see the route, live traffic and weather.</div>')
-    else:
-        with st.spinner("Reading the route, live weather and traffic..."):
-            cond = live_conditions(start, end, hour, weekday)
-        route = cond["route"]
-        wx_line = " · ".join(
-            f'{name}: {lab} {w["temp"]:.0f}°C' for name, lab, w in cond["weather_points"] if w and lab
-        ) or "Weather service unavailable"
-        html('<div class="card-title" style="margin-top:1rem">Live conditions</div>')
-        html(
-            '<div class="live-grid">'
-            f'<div class="kpi light"><div class="kpi-name">Distance</div><div class="kpi-val">{cond["straight_km"]:.1f} km</div>'
-            f'<div class="kpi-sub">{route["km"]:.1f} km by road · about {route["min"]:.0f} min</div></div>'
-            f'<div class="kpi"><div class="kpi-name">Traffic</div><div class="kpi-val">{cond["traffic"]}</div>'
-            f'<div class="kpi-sub">{cond["traffic_source"]}</div></div>'
-            f'<div class="kpi"><div class="kpi-name">Weather (worst on route)</div><div class="kpi-val">{cond["weather"] or "Unknown"}</div>'
-            f'<div class="kpi-sub">{wx_line}</div></div>'
-            f'<div class="kpi"><div class="kpi-name">Area type</div><div class="kpi-val">{cond["area"]}</div>'
-            '<div class="kpi-sub">from the delivery location</div></div></div>'
-        )
-        if not tomtom_key():
-            st.caption("Traffic is estimated from the time of day. Add a TomTom key (TOMTOM_API_KEY in secrets) for live traffic.")
-
-        with st.expander("Adjust detected values (what-if)"):
-            o1, o2, o3 = st.columns(3)
-            t_opts, w_opts, ar_opts = OPTIONS["traffic"], OPTIONS["weather"], OPTIONS["area"]
-            traffic = o1.selectbox("Traffic", t_opts, index=t_opts.index(cond["traffic"]), key=f"ov_t_{cond['traffic']}")
-            weather = o2.selectbox("Weather", w_opts, index=w_opts.index(cond["weather"]) if cond["weather"] in w_opts else 0,
-                                   key=f"ov_w_{cond['weather']}")
-            area = o3.selectbox("Area type", ar_opts, index=ar_opts.index(cond["area"]), key=f"ov_a_{cond['area']}")
-
-        line = [[float(c[0]), float(c[1])] for c in route["coords"]]
-        pts = pd.DataFrame([
-            {"lon": start[1], "lat": start[0], "color": [182, 240, 60, 255], "name": "Start"},
-            {"lon": end[1], "lat": end[0], "color": [239, 68, 68, 255], "name": "Delivery"},
-        ])
-        zoom = float(np.clip(12 - np.log2(max(cond["straight_km"], 1)), 3.5, 13))
-        st.pydeck_chart(
-            pdk.Deck(
-                layers=[
-                    pdk.Layer("PathLayer", data=[{"path": line}], get_path="path", get_color=[124, 58, 237, 220],
-                              width_min_pixels=4),
-                    pdk.Layer("ScatterplotLayer", data=pts, get_position="[lon, lat]", get_fill_color="color",
-                              get_radius=300, radius_min_pixels=9, pickable=True),
-                ],
-                initial_view_state=pdk.ViewState(latitude=(start[0] + end[0]) / 2, longitude=(start[1] + end[1]) / 2, zoom=zoom),
-                map_style="dark", tooltip={"text": "{name}"},
-            ),
-            height=340,
-        )
-
-        if predict_clicked:
-            with st.spinner("Analysing the delivery..."):
-                time.sleep(0.6)
-                row = {
-                    "distance_km": round(cond["straight_km"], 2), "agent_age": int(agent["age"]),
-                    "agent_rating": float(agent["rating"]), "order_hour": int(hour), "order_weekday": int(weekday),
-                    "weather": weather, "traffic": traffic, "vehicle": vehicle, "area": area, "category": category,
-                }
-                prob = float(model.predict_proba(pd.DataFrame([row])[FEATURES])[0, 1])
-            pct = round(prob * 100)
-            delayed = prob >= THRESHOLD
-            chips = "".join(
-                f'<span class="chip {kind}" style="animation-delay:{0.5 + i * 0.15:.2f}s">{text}</span>'
-                for i, (text, kind) in enumerate(explain(row, prob))
-            )
+            with st.spinner("Reading the route, live weather and traffic..."):
+                cond = live_conditions(start, end, hour, weekday)
+            route = cond["route"]
+            wx_line = " · ".join(
+                f'{name}: {lab} {w["temp"]:.0f}°C' for name, lab, w in cond["weather_points"] if w and lab
+            ) or "Weather service unavailable"
+            html('<div class="card-title" style="margin-top:1rem">Live conditions</div>')
             html(
-                f'<div class="result-card {"delayed" if delayed else "ontime"}">'
-                f'<div class="result-icon">{"⚠️" if delayed else "✅"}</div>'
-                f'<div class="result-body"><div class="result-label">{"Likely DELAYED" if delayed else "Likely ON TIME"}</div>'
-                f'<div class="result-sub">Agent {agent_id} · {cond["straight_km"]:.1f} km · estimated probability of delay</div></div>'
-                f'<div class="result-pct">{pct}%</div></div>'
-                '<div class="gauge"><div class="gauge-track">'
-                f'<div class="gauge-marker" style="--p:{pct}%"></div></div>'
-                '<div class="gauge-scale"><span>On time</span><span>Uncertain</span><span>Delayed</span></div></div>'
-                '<div class="card-title" style="margin-top:1.2rem">What affects this delivery (vs a typical delivery)</div>'
-                f'<div class="chips">{chips}</div>'
+                '<div class="live-grid">'
+                f'<div class="kpi light"><div class="kpi-name">Distance</div><div class="kpi-val">{cond["straight_km"]:.1f} km</div>'
+                f'<div class="kpi-sub">{route["km"]:.1f} km by road · about {route["min"]:.0f} min</div></div>'
+                f'<div class="kpi"><div class="kpi-name">Traffic</div><div class="kpi-val">{cond["traffic"]}</div>'
+                f'<div class="kpi-sub">{cond["traffic_source"]}</div></div>'
+                f'<div class="kpi"><div class="kpi-name">Weather (worst on route)</div><div class="kpi-val">{cond["weather"] or "Unknown"}</div>'
+                f'<div class="kpi-sub">{wx_line}</div></div>'
+                f'<div class="kpi"><div class="kpi-name">Area type</div><div class="kpi-val">{cond["area"]}</div>'
+                '<div class="kpi-sub">from the delivery location</div></div></div>'
             )
+            if not tomtom_key():
+                st.caption("Traffic is estimated from the time of day. Add a TomTom key (TOMTOM_API_KEY in secrets) for live traffic.")
+
+            with st.expander("Adjust detected values (what-if)"):
+                o1, o2, o3 = st.columns(3)
+                t_opts, w_opts, ar_opts = OPTIONS["traffic"], OPTIONS["weather"], OPTIONS["area"]
+                traffic = o1.selectbox("Traffic", t_opts, index=t_opts.index(cond["traffic"]), key=f"ov_t_{cond['traffic']}")
+                weather = o2.selectbox("Weather", w_opts, index=w_opts.index(cond["weather"]) if cond["weather"] in w_opts else 0,
+                                       key=f"ov_w_{cond['weather']}")
+                area = o3.selectbox("Area type", ar_opts, index=ar_opts.index(cond["area"]), key=f"ov_a_{cond['area']}")
+
+            line = [[float(c[0]), float(c[1])] for c in route["coords"]]
+            pts = pd.DataFrame([
+                {"lon": start[1], "lat": start[0], "color": [196, 181, 253, 255], "name": "Start"},
+                {"lon": end[1], "lat": end[0], "color": [139, 92, 246, 255], "name": "Delivery"},
+            ])
+            zoom = float(np.clip(12 - np.log2(max(cond["straight_km"], 1)), 3.5, 13))
+            st.pydeck_chart(
+                pdk.Deck(
+                    layers=[
+                        pdk.Layer("PathLayer", data=[{"path": line}], get_path="path", get_color=[139, 92, 246, 230],
+                                  width_min_pixels=4),
+                        pdk.Layer("ScatterplotLayer", data=pts, get_position="[lon, lat]", get_fill_color="color",
+                                  get_radius=300, radius_min_pixels=9, pickable=True),
+                    ],
+                    initial_view_state=pdk.ViewState(latitude=(start[0] + end[0]) / 2, longitude=(start[1] + end[1]) / 2, zoom=zoom),
+                    map_style="dark", tooltip={"text": "{name}"},
+                ),
+                height=340,
+            )
+
+            if predict_clicked:
+                with st.spinner("Analysing the delivery..."):
+                    time.sleep(0.6)
+                    row = {
+                        "distance_km": round(cond["straight_km"], 2), "agent_age": int(agent["age"]),
+                        "agent_rating": float(agent["rating"]), "order_hour": int(hour), "order_weekday": int(weekday),
+                        "weather": weather, "traffic": traffic, "vehicle": vehicle, "area": area, "category": category,
+                    }
+                    prob = float(model.predict_proba(pd.DataFrame([row])[FEATURES])[0, 1])
+                pct = round(prob * 100)
+                delayed = prob >= THRESHOLD
+                save_prediction_safe(row, prob, delayed, start, end, cond)
+                chips = "".join(
+                    f'<span class="chip {kind}" style="animation-delay:{0.5 + i * 0.15:.2f}s">{text}</span>'
+                    for i, (text, kind) in enumerate(explain(row, prob))
+                )
+                html(
+                    f'<div class="result-card {"delayed" if delayed else "ontime"}">'
+                    f'<div class="result-icon">{"⚠️" if delayed else "✅"}</div>'
+                    f'<div class="result-body"><div class="result-label">{"Likely DELAYED" if delayed else "Likely ON TIME"}</div>'
+                    f'<div class="result-sub">Agent {agent_id} · {cond["straight_km"]:.1f} km · estimated probability of delay</div></div>'
+                    f'<div class="result-pct">{pct}%</div></div>'
+                    '<div class="gauge"><div class="gauge-track">'
+                    f'<div class="gauge-marker" style="--p:{pct}%"></div></div>'
+                    '<div class="gauge-scale"><span>On time</span><span>Uncertain</span><span>Delayed</span></div></div>'
+                    '<div class="card-title" style="margin-top:1.2rem">What affects this delivery (vs a typical delivery)</div>'
+                    f'<div class="chips">{chips}</div>'
+                )
+
 
 # =====================================================  ABOUT
-if tab_about is not None:
-    with tab_about:
-        html(
-            '<div class="card"><div class="card-title">About the model</div>'
-            f'<p class="muted">{model_name}, tested on unseen data.</p>'
-            '<div class="kpi-grid">'
-            f'<div class="kpi"><div class="kpi-name">Accuracy</div><div class="kpi-val">{metrics.get("accuracy", 0):.1%}</div></div>'
-            f'<div class="kpi"><div class="kpi-name">Precision</div><div class="kpi-val">{metrics.get("precision", 0):.1%}</div></div>'
-            f'<div class="kpi"><div class="kpi-name">Recall</div><div class="kpi-val">{metrics.get("recall", 0):.1%}</div></div>'
-            f'<div class="kpi"><div class="kpi-name">ROC-AUC</div><div class="kpi-val">{metrics.get("roc_auc", 0):.3f}</div></div>'
-            "</div></div>"
-        )
+if page == "About":
+    html(
+        '<div class="card"><div class="card-title">About the model</div>'
+        f'<p class="muted">{model_name}, tested on unseen data.</p>'
+        '<div class="kpi-grid">'
+        f'<div class="kpi"><div class="kpi-name">Accuracy</div><div class="kpi-val">{metrics.get("accuracy", 0):.1%}</div></div>'
+        f'<div class="kpi"><div class="kpi-name">Precision</div><div class="kpi-val">{metrics.get("precision", 0):.1%}</div></div>'
+        f'<div class="kpi"><div class="kpi-name">Recall</div><div class="kpi-val">{metrics.get("recall", 0):.1%}</div></div>'
+        f'<div class="kpi"><div class="kpi-name">ROC-AUC</div><div class="kpi-val">{metrics.get("roc_auc", 0):.3f}</div></div>'
+        "</div></div>"
+    )
 
 html('<div class="app-footer">Field Project · Transport &amp; Logistics · built with scikit-learn and Streamlit</div>')

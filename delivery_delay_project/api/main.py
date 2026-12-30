@@ -17,6 +17,7 @@ from services import geo
 from services.conditions import live_conditions
 from services.errors import ServiceUnavailable
 from services.predictor import Predictor
+from services.store import get_store
 
 IST = timezone(timedelta(hours=5, minutes=30))
 state: dict = {}
@@ -29,13 +30,23 @@ async def lifespan(app: FastAPI):
     state.clear()
 
 
-app = FastAPI(title="Delivery Delay API", version="2.2.0", lifespan=lifespan)
+app = FastAPI(title="Delivery Delay API", version="2.3.0", lifespan=lifespan)
 
 
 @app.exception_handler(ServiceUnavailable)
 async def service_unavailable(_request, exc: ServiceUnavailable):
     from fastapi.responses import JSONResponse
     return JSONResponse(status_code=503, content={"detail": exc.message})
+
+
+def save_prediction_safe(features: dict, result: dict, **kw) -> None:
+    """Every prediction is stored when a database is configured. A database problem never blocks the answer."""
+    try:
+        store = get_store()
+        if store:
+            store.save_prediction(features, result["delay_probability"], result["threshold"], result["status"], source="api", **kw)
+    except Exception:
+        pass
 
 
 def predictor() -> Predictor:
@@ -110,10 +121,13 @@ def options():
 @app.post("/predict", response_model=Prediction)
 def predict(item: DeliveryInput):
     p = predictor()
+    features = item.model_dump()
     try:
-        return p.predict(item.model_dump())
+        result = p.predict(features)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+    save_prediction_safe(features, result)
+    return result
 
 
 @app.get("/geocode")
@@ -153,4 +167,7 @@ def predict_route(req: RoutePredictRequest):
         result = p.predict(features)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
+    save_prediction_safe(features, result, start=(req.start.lat, req.start.lon), end=(req.end.lat, req.end.lon),
+                         conditions={k: cond[k] for k in ("straight_km", "weather", "weather_estimated", "traffic", "traffic_estimated",
+                                                          "traffic_source", "area", "area_estimated")} | {"road_km": cond["route"]["km"]})
     return {"prediction": result, "features": features, "conditions": cond}
