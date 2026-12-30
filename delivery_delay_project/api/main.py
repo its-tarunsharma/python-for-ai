@@ -1,47 +1,51 @@
-"""FastAPI backend for the Delivery Delay Predictor (real-data model).
+"""FastAPI backend for the Delivery Delay Predictor.
 
-Run from the project folder (delivery_delay_project/):
+Run from the project folder:
     uvicorn api.main:app --reload
 Docs open at http://127.0.0.1:8000/docs
+
+The logic lives in the `services/` package; this file only describes the web endpoints.
 """
-import json
 from contextlib import asynccontextmanager
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-import joblib
-import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
-ROOT = Path(__file__).resolve().parent.parent
-MODEL_PATH = ROOT / "models" / "best_model.joblib"
-OPTIONS_PATH = ROOT / "reports" / "feature_options.json"
-THRESHOLD_PATH = ROOT / "reports" / "threshold.json"
-FEATURES = ["distance_km", "agent_age", "agent_rating", "order_hour", "order_weekday",
-            "weather", "traffic", "vehicle", "area", "category"]
+from services import geo
+from services.conditions import live_conditions
+from services.errors import ServiceUnavailable
+from services.predictor import Predictor
+
+IST = timezone(timedelta(hours=5, minutes=30))
 state: dict = {}
-
-
-def load_threshold() -> float:
-    """Decision threshold tuned in training (reports/threshold.json). Falls back to 0.5 if the file is missing."""
-    if THRESHOLD_PATH.exists():
-        return float(json.loads(THRESHOLD_PATH.read_text())["threshold"])
-    return 0.5
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    state["model"] = joblib.load(MODEL_PATH) if MODEL_PATH.exists() else None
-    state["threshold"] = load_threshold()
-    state["options"] = json.loads(OPTIONS_PATH.read_text()) if OPTIONS_PATH.exists() else {}
+    state["predictor"] = Predictor()
     yield
     state.clear()
 
 
-app = FastAPI(title="Delivery Delay API", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="Delivery Delay API", version="2.2.0", lifespan=lifespan)
 
 
+@app.exception_handler(ServiceUnavailable)
+async def service_unavailable(_request, exc: ServiceUnavailable):
+    from fastapi.responses import JSONResponse
+    return JSONResponse(status_code=503, content={"detail": exc.message})
+
+
+def predictor() -> Predictor:
+    p = state.get("predictor")
+    if p is None or not p.ready:
+        raise HTTPException(status_code=503, detail="The prediction model is not loaded.")
+    return p
+
+
+# ---------------------------------------------------------------- models
 class DeliveryInput(BaseModel):
     distance_km: float = Field(..., ge=0.1, le=100)
     agent_age: int = Field(..., ge=18, le=70)
@@ -61,26 +65,92 @@ class Prediction(BaseModel):
     status: Literal["DELAYED", "ON_TIME"]
 
 
+class Point(BaseModel):
+    lat: float = Field(..., ge=-90, le=90)
+    lon: float = Field(..., ge=-180, le=180)
+
+
+class ConditionsRequest(BaseModel):
+    start: Point
+    end: Point
+    hour: int | None = Field(None, ge=0, le=23, description="Defaults to the current hour in India")
+    weekday: int | None = Field(None, ge=0, le=6, description="0 = Monday. Defaults to today in India")
+
+
+class RoutePredictRequest(ConditionsRequest):
+    agent_age: int = Field(..., ge=18, le=70)
+    agent_rating: float = Field(..., ge=1, le=5)
+    vehicle: str
+    category: str
+    # optional what-if overrides of the detected values
+    weather: str | None = None
+    traffic: str | None = None
+    area: str | None = None
+
+
+def _when(req: ConditionsRequest) -> tuple[int, int]:
+    now = datetime.now(IST)
+    return (now.hour if req.hour is None else req.hour), (now.weekday() if req.weekday is None else req.weekday)
+
+
+# ---------------------------------------------------------------- endpoints
 @app.get("/health")
 def health():
-    return {"status": "ok", "model_loaded": state.get("model") is not None, "threshold": state.get("threshold")}
+    p = state.get("predictor")
+    return {"status": "ok", "model_loaded": bool(p and p.ready), "threshold": p.threshold if p else None}
 
 
 @app.get("/options")
 def options():
     """The category values the model was trained on."""
-    return state.get("options", {})
+    p = state.get("predictor")
+    return p.options if p else {}
 
 
 @app.post("/predict", response_model=Prediction)
 def predict(item: DeliveryInput):
-    model = state.get("model")
-    if model is None:
-        raise HTTPException(status_code=503, detail="Model not loaded")
-    for field, allowed in state.get("options", {}).items():
-        if field in item.model_fields_set and isinstance(allowed, list) and getattr(item, field, None) not in allowed:
-            raise HTTPException(status_code=422, detail=f"{field} must be one of {allowed}")
-    prob = float(model.predict_proba(pd.DataFrame([item.model_dump()])[FEATURES])[0, 1])
-    threshold = state["threshold"]
-    return Prediction(delay_probability=round(prob, 4), threshold=threshold,
-                      status="DELAYED" if prob >= threshold else "ON_TIME")
+    p = predictor()
+    try:
+        return p.predict(item.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@app.get("/geocode")
+def geocode(q: str = Query(..., min_length=3, max_length=200)):
+    """Search a place by name (India). Returns up to 5 matches."""
+    return {"results": geo.geocode(q)}
+
+
+@app.get("/reverse-geocode")
+def reverse_geocode(lat: float = Query(..., ge=-90, le=90), lon: float = Query(..., ge=-180, le=180)):
+    return {"address": geo.reverse_geocode(lat, lon)}
+
+
+@app.post("/conditions")
+def conditions(req: ConditionsRequest):
+    """Route, weather, traffic and area type for a start and end point. Each value says if it is live or estimated."""
+    p = predictor()
+    hour, weekday = _when(req)
+    return live_conditions((req.start.lat, req.start.lon), (req.end.lat, req.end.lon), hour, weekday, p.options)
+
+
+@app.post("/predict-route")
+def predict_route(req: RoutePredictRequest):
+    """Everything in one call: detect the conditions for the route, then predict.
+    The model's distance is the STRAIGHT-LINE distance, exactly as in training."""
+    p = predictor()
+    hour, weekday = _when(req)
+    cond = live_conditions((req.start.lat, req.start.lon), (req.end.lat, req.end.lon), hour, weekday, p.options)
+    features = {
+        "distance_km": max(cond["straight_km"], 0.1),
+        "agent_age": req.agent_age, "agent_rating": req.agent_rating,
+        "order_hour": hour, "order_weekday": weekday,
+        "weather": req.weather or cond["weather"], "traffic": req.traffic or cond["traffic"],
+        "vehicle": req.vehicle, "area": req.area or cond["area"], "category": req.category,
+    }
+    try:
+        result = p.predict(features)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return {"prediction": result, "features": features, "conditions": cond}
